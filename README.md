@@ -193,12 +193,16 @@ docker-compose logs -f
 
 ## License
 
-[Add your license here]
+This project is licensed under the **MIT License**.
 
-## Contributing
+---
 
-[Add contribution guidelines here]
+<div align="center">
 
-## Support
+**Built with ❤️ by [Ronas IT](https://ronasit.com)**
 
-For issues and questions, please open an issue on the repository.
+_Professional mobile development services • Open source contributors_
+
+[Website](https://ronasit.com) • [GitHub](https://github.com/RonasIT) • [Email](mailto:hello@ronasit.com)
+
+</div>
