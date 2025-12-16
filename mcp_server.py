@@ -12,12 +12,14 @@ Usage:
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import uuid
 from contextvars import ContextVar
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
 
 import httpx
 from mcp.server import Server
@@ -37,6 +39,27 @@ ALLOWED_KB_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 DEFAULT_RATE_LIMIT_PER_IP = "1000/minute"
 DEFAULT_RATE_LIMIT_PER_TOKEN = "1000/minute"
 DEFAULT_RATE_LIMIT_HEALTH = "10/minute"
+
+# Connection constants
+CONNECTION_TIMEOUT = 5.0
+CONNECTION_ID_PREFIX_HTTP = "http_"
+CONNECTION_ID_PREFIX_STDIO = "conn_"
+
+# HTTP constants
+BEARER_PREFIX = "Bearer "
+AUTHORIZATION_HEADER = "Authorization"
+SESSION_ID_HEADERS = ("mcp-session-id", "x-session-id")
+
+# Token constants
+TOKEN_HASH_LENGTH = 16
+TOKEN_MASK_LENGTH = 4
+
+# HTTP status codes
+HTTP_STATUS_TOO_LARGE = 413
+HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+HTTP_STATUS_INTERNAL_ERROR = 500
+HTTP_STATUS_UNAUTHORIZED = 401
+HTTP_STATUS_NOT_FOUND = 404
 
 # Context variable for storing current HTTP request context
 _http_request_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
@@ -86,16 +109,14 @@ class KnowledgeMCPHTTPWrapper:
         For stdio transport: Uses process ID
         For HTTP transport: Uses session ID from request context
         """
-        import os
-
         # Check if we're in HTTP mode and have request context
         if self._http_mode:
             ctx = _http_request_context.get()
             if ctx and "session_id" in ctx:
-                return f"http_{ctx['session_id']}"
+                return f"{CONNECTION_ID_PREFIX_HTTP}{ctx['session_id']}"
 
         # Fallback to process ID for stdio
-        return f"conn_{os.getpid()}"
+        return f"{CONNECTION_ID_PREFIX_STDIO}{os.getpid()}"
 
     def _get_token_for_connection(self, connection_id: str) -> Optional[str]:
         """
@@ -188,9 +209,9 @@ class KnowledgeMCPHTTPWrapper:
         """
         if not token:
             return "None"
-        if len(token) <= 8:
+        if len(token) <= TOKEN_MASK_LENGTH * 2:
             return "****"
-        return f"{token[:4]}...{token[-4:]}"
+        return f"{token[:TOKEN_MASK_LENGTH]}...{token[-TOKEN_MASK_LENGTH:]}"
 
     async def get_client_for_connection(self, connection_id: str) -> httpx.AsyncClient:
         """
@@ -312,10 +333,100 @@ class KnowledgeMCPHTTPWrapper:
             return "An error occurred while processing the request. Please try again."
 
         # Limit error message length
-        if len(error_text) > 500:
-            return error_text[:500] + "..."
+        MAX_ERROR_MESSAGE_LENGTH = 500
+        if len(error_text) > MAX_ERROR_MESSAGE_LENGTH:
+            return error_text[:MAX_ERROR_MESSAGE_LENGTH] + "..."
 
         return error_text
+
+    async def _handle_http_error(
+        self, e: httpx.HTTPStatusError, connection_id: str, kb_id: Optional[str] = None
+    ) -> None:
+        """
+        Handle HTTP errors consistently across all methods.
+
+        Args:
+            e: HTTPStatusError from httpx
+            connection_id: Connection ID for logging and cleanup
+            kb_id: Optional knowledge base ID for 404 errors
+
+        Raises:
+            ValueError: For authentication (401) or not found (404) errors
+            RuntimeError: For other HTTP errors
+        """
+        if e.response.status_code == HTTP_STATUS_UNAUTHORIZED:
+            conn_id_short = connection_id[:8]
+            log.warning(
+                f"Authentication failed for connection {conn_id_short}... " f"(401 Unauthorized)"
+            )
+            await self._cleanup_connection(connection_id)
+            raise ValueError("Authentication failed. Please check your API token.")
+        elif e.response.status_code == HTTP_STATUS_NOT_FOUND and kb_id:
+            raise ValueError(f"Knowledge base not found: {kb_id}")
+        else:
+            error_msg = self._sanitize_error_message(
+                f"HTTP error {e.response.status_code}: Request failed"
+            )
+            raise RuntimeError(error_msg)
+
+    def _get_tool_definitions(self) -> list[Tool]:
+        """
+        Get list of available MCP tools.
+
+        Returns:
+            List of Tool objects defining available tools
+        """
+        return [
+            Tool(
+                name="search_knowledge_base",
+                description="Search a knowledge base using semantic search via Open WebUI API",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "knowledge_base_id": {
+                            "type": "string",
+                            "description": "The ID of the knowledge base to search",
+                        },
+                        "query": {"type": "string", "description": "The search query"},
+                        "k": {
+                            "type": "integer",
+                            "description": "Number of results to return (default: 5)",
+                            "default": 5,
+                        },
+                    },
+                    "required": ["knowledge_base_id", "query"],
+                },
+            ),
+            Tool(
+                name="list_knowledge_bases",
+                description="List all knowledge bases accessible via Open WebUI API",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "permission": {
+                            "type": "string",
+                            "enum": ["read", "write"],
+                            "description": "Filter by permission level",
+                            "default": "read",
+                        }
+                    },
+                },
+            ),
+            Tool(
+                name="get_knowledge_base_info",
+                description=("Get detailed information about a knowledge base via Open WebUI API"),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "knowledge_base_id": {
+                            "type": "string",
+                            "description": "The ID of the knowledge base",
+                        }
+                    },
+                    "required": ["knowledge_base_id"],
+                },
+            ),
+        ]
 
     def _register_handlers(self):
         """Register MCP protocol handlers."""
@@ -323,62 +434,10 @@ class KnowledgeMCPHTTPWrapper:
         @self.server.list_tools()
         async def list_tools() -> list[Tool]:
             """List available tools."""
-            return [
-                Tool(
-                    name="search_knowledge_base",
-                    description="Search a knowledge base using semantic search via Open WebUI API",
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "knowledge_base_id": {
-                                "type": "string",
-                                "description": "The ID of the knowledge base to search",
-                            },
-                            "query": {"type": "string", "description": "The search query"},
-                            "k": {
-                                "type": "integer",
-                                "description": "Number of results to return (default: 5)",
-                                "default": 5,
-                            },
-                        },
-                        "required": ["knowledge_base_id", "query"],
-                    },
-                ),
-                Tool(
-                    name="list_knowledge_bases",
-                    description="List all knowledge bases accessible via Open WebUI API",
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "permission": {
-                                "type": "string",
-                                "enum": ["read", "write"],
-                                "description": "Filter by permission level",
-                                "default": "read",
-                            }
-                        },
-                    },
-                ),
-                Tool(
-                    name="get_knowledge_base_info",
-                    description=(
-                        "Get detailed information about a knowledge base via Open WebUI API"
-                    ),
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "knowledge_base_id": {
-                                "type": "string",
-                                "description": "The ID of the knowledge base",
-                            }
-                        },
-                        "required": ["knowledge_base_id"],
-                    },
-                ),
-            ]
+            return self._get_tool_definitions()
 
         @self.server.call_tool()
-        async def call_tool(name: str, arguments: dict) -> Sequence[TextContent]:
+        async def call_tool(name: str, arguments: Dict[str, Any]) -> Sequence[TextContent]:
             """Handle tool calls via HTTP."""
             # Get connection ID for this request
             connection_id = self._get_connection_id()
@@ -435,14 +494,8 @@ class KnowledgeMCPHTTPWrapper:
 
                 return resources
             except httpx.HTTPStatusError as e:
-                if e.response.status_code == 401:
-                    conn_id_short = connection_id[:8]
-                    log.warning(
-                        f"Authentication failed for connection {conn_id_short}... "
-                        f"(401 Unauthorized)"
-                    )
-                    # Clean up invalid connection
-                    await self._cleanup_connection(connection_id)
+                if e.response.status_code == HTTP_STATUS_UNAUTHORIZED:
+                    await self._handle_http_error(e, connection_id)
                 log.exception(f"Error listing resources: {e}")
                 return []
             except Exception as e:
@@ -471,23 +524,10 @@ class KnowledgeMCPHTTPWrapper:
 
                 return json.dumps(kb_data, indent=2)
             except httpx.HTTPStatusError as e:
-                if e.response.status_code == 401:
-                    conn_id_short = connection_id[:8]
-                    log.warning(
-                        f"Authentication failed for connection {conn_id_short}... "
-                        f"(401 Unauthorized)"
-                    )
-                    await self._cleanup_connection(connection_id)
-                    raise ValueError("Authentication failed. Please check your API token.")
-                if e.response.status_code == 404:
-                    raise ValueError(f"Knowledge base not found: {kb_id}")
-                error_msg = self._sanitize_error_message(
-                    f"HTTP error {e.response.status_code}: Request failed"
-                )
-                raise RuntimeError(error_msg)
+                await self._handle_http_error(e, connection_id, kb_id=kb_id)
 
     async def _search_knowledge_base_http(
-        self, arguments: dict, client: httpx.AsyncClient
+        self, arguments: Dict[str, Any], client: httpx.AsyncClient
     ) -> Sequence[TextContent]:
         """Search a knowledge base via HTTP API."""
         kb_id = arguments.get("knowledge_base_id")
@@ -560,7 +600,7 @@ class KnowledgeMCPHTTPWrapper:
             raise RuntimeError("An error occurred while searching the knowledge base")
 
     async def _list_knowledge_bases_http(
-        self, arguments: dict, client: httpx.AsyncClient
+        self, arguments: Dict[str, Any], client: httpx.AsyncClient
     ) -> Sequence[TextContent]:
         """List knowledge bases via HTTP API."""
         permission = arguments.get("permission", "read")
@@ -592,23 +632,14 @@ class KnowledgeMCPHTTPWrapper:
             return [TextContent(type="text", text=result_text)]
 
         except httpx.HTTPStatusError as e:
-            if e.response.status_code == 401:
-                connection_id = self._get_connection_id()
-                log.warning(
-                    f"Authentication failed for connection {connection_id[:8]}. (401 Unauthorized)"
-                )
-                await self._cleanup_connection(connection_id)
-                raise ValueError("Authentication failed. Please check your API token.")
-            error_msg = self._sanitize_error_message(
-                f"HTTP error {e.response.status_code}: Request failed"
-            )
-            raise RuntimeError(error_msg)
+            connection_id = self._get_connection_id()
+            await self._handle_http_error(e, connection_id)
         except Exception as e:
             log.exception(f"Error listing knowledge bases: {e}")
             raise RuntimeError("An error occurred while listing knowledge bases")
 
     async def _get_knowledge_base_info_http(
-        self, arguments: dict, client: httpx.AsyncClient
+        self, arguments: Dict[str, Any], client: httpx.AsyncClient
     ) -> Sequence[TextContent]:
         """Get knowledge base information via HTTP API."""
         kb_id = arguments.get("knowledge_base_id")
@@ -729,7 +760,7 @@ class KnowledgeMCPHTTPWrapper:
             session_id: str, transport: StreamableHTTPServerTransport
         ):
             """Run MCP server connected to transport streams."""
-            connection_id = f"http_{session_id}"
+            connection_id = f"{CONNECTION_ID_PREFIX_HTTP}{session_id}"
             try:
                 # Establish connection and keep it alive
                 connection_manager = transport.connect()
@@ -763,56 +794,44 @@ class KnowledgeMCPHTTPWrapper:
 
         def get_token_for_rate_limit(request: Request) -> str:
             """Extract token from request for rate limiting."""
-            auth_header = request.headers.get("Authorization", "")
-            if auth_header.startswith("Bearer "):
-                token = auth_header[7:].strip()
+            auth_header = request.headers.get(AUTHORIZATION_HEADER, "")
+            if auth_header.startswith(BEARER_PREFIX):
+                token = auth_header[len(BEARER_PREFIX) :].strip()
                 if self._validate_token(token):
                     # Use token hash for rate limiting (don't store full token)
-                    import hashlib
-
-                    return hashlib.sha256(token.encode()).hexdigest()[:16]
+                    return hashlib.sha256(token.encode()).hexdigest()[:TOKEN_HASH_LENGTH]
             # Fall back to IP if no valid token
             return get_remote_address(request)
 
-        @app.post("/mcp")
-        @app.get("/mcp")  # Also handle GET for SSE connections
-        @limiter.limit(rate_limit_per_token, key_func=get_token_for_rate_limit)
-        async def handle_mcp_request(request: Request):
-            """Handle MCP requests via HTTP POST with SSE streaming."""
-            # Enforce request size limit
-            content_length = request.headers.get("content-length")
-            if content_length and int(content_length) > MAX_REQUEST_SIZE:
-                return {"error": "Request body too large"}, 413
-
-            # Extract session ID from headers or generate one
-            session_id = request.headers.get("mcp-session-id") or request.headers.get(
-                "x-session-id"
+        def _extract_session_id(self, request: Request) -> str:
+            """Extract or generate session ID from request headers."""
+            session_id = request.headers.get(SESSION_ID_HEADERS[0]) or request.headers.get(
+                SESSION_ID_HEADERS[1]
             )
             if not session_id:
-                import uuid
-
                 session_id = str(uuid.uuid4())
+            return session_id
 
-            connection_id = f"http_{session_id}"
+        def _extract_token_from_request(self, request: Request) -> Optional[str]:
+            """Extract and validate token from Authorization header."""
+            auth_header = request.headers.get(AUTHORIZATION_HEADER, "")
+            if auth_header.startswith(BEARER_PREFIX):
+                token = auth_header[len(BEARER_PREFIX) :].strip()
+                if self._validate_token(token):
+                    return token
+                log.warning("Invalid token format in request")
+            return None
 
-            # Extract token from Authorization header
-            auth_header = request.headers.get("Authorization", "")
-            token = None
-            if auth_header.startswith("Bearer "):
-                token = auth_header[7:].strip()
-                if not self._validate_token(token):
-                    log.warning(f"Invalid token format for session {session_id[:8]}...")
-                    token = None
-
-            # Set request context for handlers to access
-            ctx = {"session_id": session_id, "token": token, "connection_id": connection_id}
-            _http_request_context.set(ctx)
-
-            # Store token for this connection
-            if token:
-                self.connection_tokens[connection_id] = token
-                log.debug(f"Stored token for HTTP session {session_id[:8]}...")
-
+        async def _ensure_transport_ready(
+            self,
+            session_id: str,
+            session_transports: Dict[str, StreamableHTTPServerTransport],
+            session_tasks: Dict[str, asyncio.Task],
+            session_connections: Dict[str, Any],
+            connection_ready: Dict[str, asyncio.Event],
+            run_server_for_transport: Callable,
+        ) -> StreamableHTTPServerTransport:
+            """Ensure transport is ready for the session."""
             # Get or create transport for this session
             if session_id not in session_transports:
                 transport = StreamableHTTPServerTransport(
@@ -828,7 +847,9 @@ class KnowledgeMCPHTTPWrapper:
 
                 # Wait for connection to be established (with timeout)
                 try:
-                    await asyncio.wait_for(connection_ready[session_id].wait(), timeout=5.0)
+                    await asyncio.wait_for(
+                        connection_ready[session_id].wait(), timeout=CONNECTION_TIMEOUT
+                    )
                     log.debug(f"Connection established for session {session_id[:8]}...")
                 except asyncio.TimeoutError:
                     log.warning(
@@ -851,13 +872,54 @@ class KnowledgeMCPHTTPWrapper:
                     session_tasks[session_id] = new_task
                     # Wait for new connection
                     try:
-                        await asyncio.wait_for(connection_ready[session_id].wait(), timeout=5.0)
+                        await asyncio.wait_for(
+                            connection_ready[session_id].wait(), timeout=CONNECTION_TIMEOUT
+                        )
                     except asyncio.TimeoutError:
                         log.warning(f"Reconnection timeout for session {session_id[:8]}...")
 
             # Verify transport is ready (has active connection)
             if session_id not in session_connections:
-                return {"error": "Transport connection not established"}, 503
+                raise RuntimeError("Transport connection not established")
+
+            return transport
+
+        @app.post("/mcp")
+        @app.get("/mcp")  # Also handle GET for SSE connections
+        @limiter.limit(rate_limit_per_token, key_func=get_token_for_rate_limit)
+        async def handle_mcp_request(request: Request):
+            """Handle MCP requests via HTTP POST with SSE streaming."""
+            # Enforce request size limit
+            content_length = request.headers.get("content-length")
+            if content_length and int(content_length) > MAX_REQUEST_SIZE:
+                return {"error": "Request body too large"}, HTTP_STATUS_TOO_LARGE
+
+            # Extract session ID and token
+            session_id = self._extract_session_id(request)
+            connection_id = f"{CONNECTION_ID_PREFIX_HTTP}{session_id}"
+            token = self._extract_token_from_request(request)
+
+            # Set request context for handlers to access
+            ctx = {"session_id": session_id, "token": token, "connection_id": connection_id}
+            _http_request_context.set(ctx)
+
+            # Store token for this connection
+            if token:
+                self.connection_tokens[connection_id] = token
+                log.debug(f"Stored token for HTTP session {session_id[:8]}...")
+
+            # Ensure transport is ready
+            try:
+                transport = await self._ensure_transport_ready(
+                    session_id,
+                    session_transports,
+                    session_tasks,
+                    session_connections,
+                    connection_ready,
+                    run_server_for_transport,
+                )
+            except RuntimeError as e:
+                return {"error": str(e)}, HTTP_STATUS_SERVICE_UNAVAILABLE
 
             # Use ASGI interface - FastAPI requests are ASGI-compatible
             # We'll create an ASGI response handler
@@ -914,7 +976,7 @@ class KnowledgeMCPHTTPWrapper:
 
                 # Enforce request size limit
                 if len(body) > MAX_REQUEST_SIZE:
-                    return {"error": "Request body too large"}, 413
+                    return {"error": "Request body too large"}, HTTP_STATUS_TOO_LARGE
 
                 receive_queue.put_nowait({"type": "http.request", "body": body, "more_body": False})
 
@@ -963,12 +1025,12 @@ class KnowledgeMCPHTTPWrapper:
                         )
 
                 # Fallback response
-                return {"error": "No response from transport"}, 500
+                return {"error": "No response from transport"}, HTTP_STATUS_INTERNAL_ERROR
 
             except Exception as e:
                 log.exception(f"Error handling MCP request: {e}")
                 # Don't expose internal error details to client
-                return {"error": "Internal server error"}, 500
+                return {"error": "Internal server error"}, HTTP_STATUS_INTERNAL_ERROR
 
         @app.get("/health")
         @limiter.limit(rate_limit_health)
