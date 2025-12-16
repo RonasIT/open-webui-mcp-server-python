@@ -190,6 +190,22 @@ docker-compose logs -f
 | `MCP_TRANSPORT` | Transport mode: `stdio` or `http` | `stdio` |
 | `MCP_HTTP_HOST` | HTTP server host | `0.0.0.0` |
 | `MCP_HTTP_PORT` | HTTP server port | `8001` |
+| `MCP_CORS_ORIGINS` | Comma-separated list of allowed CORS origins (empty = no CORS) | Empty (no CORS) |
+| `MCP_RATE_LIMIT_PER_IP` | Rate limit per IP address (e.g., "1000/minute") | `1000/minute` |
+| `MCP_RATE_LIMIT_PER_TOKEN` | Rate limit per token (e.g., "1000/minute") | `1000/minute` |
+| `MCP_RATE_LIMIT_HEALTH` | Rate limit for health endpoint (e.g., "10/minute") | `10/minute` |
+
+## Security
+
+This server implements several security measures:
+
+- **Input Validation**: All user inputs are validated and sanitized
+- **CORS Protection**: CORS is disabled by default; configure via `MCP_CORS_ORIGINS`
+- **Rate Limiting**: Per-IP and per-token rate limiting to prevent DoS attacks
+- **Request Size Limits**: Maximum request body size of 10MB
+- **Error Message Sanitization**: Backend error details are not exposed to clients
+- **Token Validation**: Enhanced token format validation
+- **Connection Limits**: HTTP client connection pooling with limits
 
 ## License
 

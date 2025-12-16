@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from contextvars import ContextVar
 from typing import Any, Dict, Optional, Sequence
 
@@ -25,6 +26,17 @@ from mcp.server.streamable_http import StreamableHTTPServerTransport
 from mcp.types import Resource, TextContent, Tool
 
 log = logging.getLogger(__name__)
+
+# Security constants
+MAX_REQUEST_SIZE = 10 * 1024 * 1024  # 10MB
+MAX_QUERY_LENGTH = 10000
+MAX_KB_ID_LENGTH = 255
+ALLOWED_KB_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+# Rate limiting defaults (can be overridden via environment variables)
+DEFAULT_RATE_LIMIT_PER_IP = "1000/minute"
+DEFAULT_RATE_LIMIT_PER_TOKEN = "1000/minute"
+DEFAULT_RATE_LIMIT_HEALTH = "10/minute"
 
 # Context variable for storing current HTTP request context
 _http_request_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
@@ -146,9 +158,23 @@ class KnowledgeMCPHTTPWrapper:
         if not token or not isinstance(token, str):
             return False
 
-        # Token should start with "sk-" (API key) or be a JWT (contains dots)
         token = token.strip()
-        return token.startswith("sk-") or ("." in token and len(token) > 20)
+
+        # API key format: starts with "sk-" and has reasonable length
+        if token.startswith("sk-"):
+            # Allow minimum length of 3 ("sk-") but prefer longer tokens
+            # Maximum length to prevent abuse
+            return len(token) >= 3 and len(token) <= 500
+
+        # JWT format: should have 2 or 3 parts separated by dots
+        # (unsigned JWTs have 2 parts, signed have 3)
+        if "." in token:
+            parts = token.split(".")
+            if len(parts) in (2, 3):
+                # Basic JWT structure check: header.payload or header.payload.signature
+                return all(len(part) > 0 for part in parts) and len(token) > 20
+
+        return False
 
     def _mask_token(self, token: Optional[str]) -> str:
         """
@@ -187,16 +213,20 @@ class KnowledgeMCPHTTPWrapper:
         token = self._get_token_for_connection(connection_id)
 
         if not token:
-            masked_default = self._mask_token(self.default_api_token)
             raise ValueError(
                 f"No API token found for connection {connection_id[:8]}... "
-                f"Please set OPEN_WEBUI_API_TOKEN environment variable. "
-                f"(Default token: {masked_default})"
+                f"Please set OPEN_WEBUI_API_TOKEN environment variable or provide "
+                f"Authorization header with Bearer token."
             )
 
         # Create new client with connection's token
         headers = {"Authorization": f"Bearer {token}"}
-        client = httpx.AsyncClient(base_url=self.api_base_url, headers=headers, timeout=30.0)
+        client = httpx.AsyncClient(
+            base_url=self.api_base_url,
+            headers=headers,
+            timeout=httpx.Timeout(30.0, connect=10.0),
+            limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
+        )
 
         self.connection_clients[connection_id] = client
         masked_token = self._mask_token(token)
@@ -226,6 +256,66 @@ class KnowledgeMCPHTTPWrapper:
             del self.connection_tokens[connection_id]
 
         log.debug(f"Cleaned up resources for connection {connection_id[:8]}...")
+
+    def _validate_knowledge_base_id(self, kb_id: str) -> None:
+        """
+        Validate knowledge base ID format.
+
+        Args:
+            kb_id: Knowledge base ID to validate
+
+        Raises:
+            ValueError: If ID is invalid
+        """
+        if not kb_id or not isinstance(kb_id, str):
+            raise ValueError("knowledge_base_id must be a non-empty string")
+
+        kb_id = kb_id.strip()
+
+        if len(kb_id) > MAX_KB_ID_LENGTH:
+            raise ValueError(f"knowledge_base_id exceeds maximum length of {MAX_KB_ID_LENGTH}")
+
+        if not ALLOWED_KB_ID_PATTERN.match(kb_id):
+            raise ValueError("knowledge_base_id contains invalid characters")
+
+    def _validate_query(self, query: str) -> None:
+        """
+        Validate search query.
+
+        Args:
+            query: Query string to validate
+
+        Raises:
+            ValueError: If query is invalid
+        """
+        if not query or not isinstance(query, str):
+            raise ValueError("query must be a non-empty string")
+
+        query = query.strip()
+
+        if len(query) > MAX_QUERY_LENGTH:
+            raise ValueError(f"query exceeds maximum length of {MAX_QUERY_LENGTH}")
+
+    def _sanitize_error_message(self, error_text: str) -> str:
+        """
+        Sanitize error messages to prevent information disclosure.
+
+        Args:
+            error_text: Raw error text from backend
+
+        Returns:
+            Sanitized error message safe to return to client
+        """
+        # Remove potential sensitive information patterns
+        # Replace HTTP error details with generic message
+        if "HTTP error" in error_text or "status" in error_text.lower():
+            return "An error occurred while processing the request. Please try again."
+
+        # Limit error message length
+        if len(error_text) > 500:
+            return error_text[:500] + "..."
+
+        return error_text
 
     def _register_handlers(self):
         """Register MCP protocol handlers."""
@@ -366,6 +456,7 @@ class KnowledgeMCPHTTPWrapper:
                 raise ValueError(f"Invalid resource URI: {uri}")
 
             kb_id = uri.replace("knowledge://", "")
+            self._validate_knowledge_base_id(kb_id)
             connection_id = self._get_connection_id()
 
             try:
@@ -390,7 +481,10 @@ class KnowledgeMCPHTTPWrapper:
                     raise ValueError("Authentication failed. Please check your API token.")
                 if e.response.status_code == 404:
                     raise ValueError(f"Knowledge base not found: {kb_id}")
-                raise RuntimeError(f"HTTP error: {e.response.text}")
+                error_msg = self._sanitize_error_message(
+                    f"HTTP error {e.response.status_code}: Request failed"
+                )
+                raise RuntimeError(error_msg)
 
     async def _search_knowledge_base_http(
         self, arguments: dict, client: httpx.AsyncClient
@@ -402,6 +496,14 @@ class KnowledgeMCPHTTPWrapper:
 
         if not kb_id or not query:
             raise ValueError("knowledge_base_id and query are required")
+
+        # Validate inputs
+        self._validate_knowledge_base_id(kb_id)
+        self._validate_query(query)
+
+        # Validate k parameter
+        if not isinstance(k, int) or k < 1 or k > 100:
+            raise ValueError("k must be an integer between 1 and 100")
 
         try:
             # Use the retrieval API endpoint
@@ -449,16 +551,23 @@ class KnowledgeMCPHTTPWrapper:
                 raise ValueError("Authentication failed. Please check your API token.")
             if e.response.status_code == 404:
                 raise ValueError(f"Knowledge base not found: {kb_id}")
-            raise RuntimeError(f"HTTP error: {e.response.text}")
+            error_msg = self._sanitize_error_message(
+                f"HTTP error {e.response.status_code}: Request failed"
+            )
+            raise RuntimeError(error_msg)
         except Exception as e:
             log.exception(f"Error searching knowledge base: {e}")
-            raise RuntimeError(f"Error searching knowledge base: {str(e)}")
+            raise RuntimeError("An error occurred while searching the knowledge base")
 
     async def _list_knowledge_bases_http(
         self, arguments: dict, client: httpx.AsyncClient
     ) -> Sequence[TextContent]:
         """List knowledge bases via HTTP API."""
         permission = arguments.get("permission", "read")
+
+        # Validate permission parameter
+        if permission not in ("read", "write"):
+            raise ValueError("permission must be 'read' or 'write'")
 
         try:
             # Use /list endpoint for write permission, / for read
@@ -490,10 +599,13 @@ class KnowledgeMCPHTTPWrapper:
                 )
                 await self._cleanup_connection(connection_id)
                 raise ValueError("Authentication failed. Please check your API token.")
-            raise RuntimeError(f"HTTP error: {e.response.text}")
+            error_msg = self._sanitize_error_message(
+                f"HTTP error {e.response.status_code}: Request failed"
+            )
+            raise RuntimeError(error_msg)
         except Exception as e:
             log.exception(f"Error listing knowledge bases: {e}")
-            raise RuntimeError(f"Error listing knowledge bases: {str(e)}")
+            raise RuntimeError("An error occurred while listing knowledge bases")
 
     async def _get_knowledge_base_info_http(
         self, arguments: dict, client: httpx.AsyncClient
@@ -503,6 +615,9 @@ class KnowledgeMCPHTTPWrapper:
 
         if not kb_id:
             raise ValueError("knowledge_base_id is required")
+
+        # Validate input
+        self._validate_knowledge_base_id(kb_id)
 
         try:
             response = await client.get(f"/knowledge/{kb_id}")
@@ -522,7 +637,10 @@ class KnowledgeMCPHTTPWrapper:
                 raise ValueError("Authentication failed. Please check your API token.")
             if e.response.status_code == 404:
                 raise ValueError(f"Knowledge base not found: {kb_id}")
-            raise RuntimeError(f"HTTP error: {e.response.text}")
+            error_msg = self._sanitize_error_message(
+                f"HTTP error {e.response.status_code}: Request failed"
+            )
+            raise RuntimeError(error_msg)
 
     async def run_stdio(self):
         """Run the server using stdio transport."""
@@ -552,10 +670,13 @@ class KnowledgeMCPHTTPWrapper:
             from fastapi import FastAPI, Request
             from fastapi.middleware.cors import CORSMiddleware
             from fastapi.responses import StreamingResponse
+            from slowapi import Limiter, _rate_limit_exceeded_handler
+            from slowapi.errors import RateLimitExceeded
+            from slowapi.util import get_remote_address
         except ImportError:
             raise ImportError(
-                "FastAPI and uvicorn are required for HTTP transport. "
-                "Install with: pip install fastapi uvicorn[standard]"
+                "FastAPI, uvicorn, and slowapi are required for HTTP transport. "
+                "Install with: pip install fastapi uvicorn[standard] slowapi"
             )
 
         self._http_mode = True
@@ -565,13 +686,36 @@ class KnowledgeMCPHTTPWrapper:
             version="1.0.0",
         )
 
+        # Initialize rate limiter
+        # Get rate limit configuration from environment or use defaults
+        rate_limit_per_ip = os.getenv("MCP_RATE_LIMIT_PER_IP", DEFAULT_RATE_LIMIT_PER_IP)
+        rate_limit_per_token = os.getenv("MCP_RATE_LIMIT_PER_TOKEN", DEFAULT_RATE_LIMIT_PER_TOKEN)
+        rate_limit_health = os.getenv("MCP_RATE_LIMIT_HEALTH", DEFAULT_RATE_LIMIT_HEALTH)
+
+        limiter = Limiter(
+            key_func=get_remote_address,
+            default_limits=[rate_limit_per_ip],
+            storage_uri="memory://",
+        )
+        app.state.limiter = limiter
+        app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
         # Add CORS middleware for web clients
+        # Get allowed origins from environment or default to empty (no CORS)
+        allowed_origins_env = os.getenv("MCP_CORS_ORIGINS", "")
+        if allowed_origins_env:
+            allowed_origins = [origin.strip() for origin in allowed_origins_env.split(",")]
+        else:
+            # Default: no CORS (empty list) - most secure
+            # Set MCP_CORS_ORIGINS environment variable to enable CORS
+            allowed_origins = []
+
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=["*"],  # Configure appropriately for production
+            allow_origins=allowed_origins,
             allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_methods=["GET", "POST"],
+            allow_headers=["Authorization", "Content-Type", "mcp-session-id", "x-session-id"],
         )
 
         # Store transport instances and connection managers per session
@@ -617,10 +761,29 @@ class KnowledgeMCPHTTPWrapper:
                 if session_id in connection_ready:
                     del connection_ready[session_id]
 
+        def get_token_for_rate_limit(request: Request) -> str:
+            """Extract token from request for rate limiting."""
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.startswith("Bearer "):
+                token = auth_header[7:].strip()
+                if self._validate_token(token):
+                    # Use token hash for rate limiting (don't store full token)
+                    import hashlib
+
+                    return hashlib.sha256(token.encode()).hexdigest()[:16]
+            # Fall back to IP if no valid token
+            return get_remote_address(request)
+
         @app.post("/mcp")
         @app.get("/mcp")  # Also handle GET for SSE connections
+        @limiter.limit(rate_limit_per_token, key_func=get_token_for_rate_limit)
         async def handle_mcp_request(request: Request):
             """Handle MCP requests via HTTP POST with SSE streaming."""
+            # Enforce request size limit
+            content_length = request.headers.get("content-length")
+            if content_length and int(content_length) > MAX_REQUEST_SIZE:
+                return {"error": "Request body too large"}, 413
+
             # Extract session ID from headers or generate one
             session_id = request.headers.get("mcp-session-id") or request.headers.get(
                 "x-session-id"
@@ -748,6 +911,11 @@ class KnowledgeMCPHTTPWrapper:
                 # Create a queue for receive calls
                 receive_queue = asyncio.Queue()
                 body = await request.body()
+
+                # Enforce request size limit
+                if len(body) > MAX_REQUEST_SIZE:
+                    return {"error": "Request body too large"}, 413
+
                 receive_queue.put_nowait({"type": "http.request", "body": body, "more_body": False})
 
                 async def receive():
@@ -799,9 +967,11 @@ class KnowledgeMCPHTTPWrapper:
 
             except Exception as e:
                 log.exception(f"Error handling MCP request: {e}")
-                return {"error": str(e)}, 500
+                # Don't expose internal error details to client
+                return {"error": "Internal server error"}, 500
 
         @app.get("/health")
+        @limiter.limit(rate_limit_health)
         async def health_check():
             """Health check endpoint."""
             return {
