@@ -8,7 +8,7 @@ An MCP (Model Context Protocol) server that exposes [Open WebUI](https://github.
 - 📚 **Knowledge Base Management** - List and get information about knowledge bases
 - 👥 **Multi-User Support** - Each connection uses its own API token for isolation
 - 🌐 **Dual Transport Modes** - Supports both stdio (local) and HTTP (remote) transports
-- 🔒 **Secure** - Per-connection authentication and isolation
+- 🔒 **Secure** - Per-connection authentication, input validation, rate limiting, CORS protection
 
 ## Quick Start
 
@@ -16,44 +16,34 @@ An MCP (Model Context Protocol) server that exposes [Open WebUI](https://github.
 
 - Python 3.8+ or Docker
 - Open WebUI instance with API access
-- Your Open WebUI API token (Settings → Account → API keys)
+- API token from Open WebUI (Settings → Account → API keys)
 
 ### Installation
-
-**Using uvx (Recommended):**
-
-```bash
-pip install uv  # or: brew install uv
-```
-
-**Or manual:**
 
 ```bash
 pip install -r requirements.txt
 ```
 
-## Transport Modes
+Or using `uvx`:
 
-| Feature | stdio Mode | HTTP Mode |
-|---------|------------|-----------|
-| **Deployment** | Per-client process | Single server |
-| **Remote Access** | No | Yes |
-| **Best For** | Local development | Production, teams |
+```bash
+pip install uv  # or: brew install uv
+uvx --from . python mcp_server.py
+```
 
-### stdio Mode (Local Development)
+## Usage
 
-**Run:**
+### stdio Mode (Local)
 
 ```bash
 export OPEN_WEBUI_API_URL="https://your-open-webui-instance.com/api/v1"
 export OPEN_WEBUI_API_TOKEN="sk-your-token-here"
-
-uvx --from . python mcp_server.py
+python mcp_server.py
 ```
 
 ### HTTP Mode (Production)
 
-**Using Docker Compose:**
+**Docker Compose:**
 
 ```bash
 # Create .env file
@@ -66,14 +56,13 @@ docker-compose up -d
 docker-compose logs -f
 ```
 
-**Or direct Python:**
+**Direct Python:**
 
 ```bash
 export OPEN_WEBUI_API_URL="https://your-open-webui-instance.com/api/v1"
 export MCP_TRANSPORT="http"
 export MCP_HTTP_PORT="8001"
-
-uvx --from . python mcp_server.py
+python mcp_server.py
 ```
 
 Server endpoints:
@@ -92,15 +81,10 @@ Edit `~/.cursor/mcp.json`:
   "mcpServers": {
     "open-webui-knowledge": {
       "command": "uvx",
-      "args": [
-        "--from",
-        "/path/to/open-web-ui-mcp-server",
-        "python",
-        "/path/to/open-web-ui-mcp-server/mcp_server.py"
-      ],
+      "args": ["--from", "/path/to/open-webui-mcp-server", "python", "/path/to/open-webui-mcp-server/mcp_server.py"],
       "env": {
         "OPEN_WEBUI_API_URL": "https://your-open-webui-instance.com/api/v1",
-        "OPEN_WEBUI_API_TOKEN": "sk-your-personal-token-here"
+        "OPEN_WEBUI_API_TOKEN": "sk-your-token-here"
       }
     }
   }
@@ -115,71 +99,25 @@ Edit `~/.cursor/mcp.json`:
     "open-webui-knowledge": {
       "url": "http://localhost:8001/mcp",
       "headers": {
-        "Authorization": "Bearer sk-your-personal-token-here"
+        "Authorization": "Bearer sk-your-token-here"
       }
     }
   }
 }
 ```
 
-Turn-on server after configuration.
-
 ## Available Tools
 
-### `list_knowledge_bases`
+- **`list_knowledge_bases`** - List all accessible knowledge bases
+  - `permission` (optional): `"read"` or `"write"` (default: `"read"`)
 
-List all knowledge bases you have access to.
+- **`search_knowledge_base`** - Search a knowledge base using semantic search
+  - `knowledge_base_id` (required): The ID of the knowledge base
+  - `query` (required): Your search query
+  - `k` (optional): Number of results (default: 5)
 
-**Parameters:**
-
-- `permission` (optional): `"read"` or `"write"` (default: `"read"`)
-
-### `search_knowledge_base`
-
-Search a knowledge base using semantic search.
-
-**Parameters:**
-
-- `knowledge_base_id` (required): The ID of the knowledge base
-- `query` (required): Your search query
-- `k` (optional): Number of results (default: 5)
-
-### `get_knowledge_base_info`
-
-Get detailed information about a specific knowledge base.
-
-**Parameters:**
-
-- `knowledge_base_id` (required): The ID of the knowledge base
-
-## Multi-User Support
-
-Each connection uses its own API token for isolation:
-
-- **stdio mode**: Each process reads `OPEN_WEBUI_API_TOKEN` from its environment
-- **HTTP mode**: Each request includes `Authorization: Bearer <token>` header
-
-## Getting Your API Token
-
-1. Log into Open WebUI
-2. Go to **Settings → Account**
-3. Scroll to **"API keys"** section
-4. Click **"Show"** to reveal your API key (starts with `sk-`)
-
-## Docker Deployment
-
-```bash
-# Create .env file
-cat > .env << EOF
-OPEN_WEBUI_API_URL=https://your-open-webui-instance.com/api/v1
-EOF
-
-# Start server
-docker-compose up -d
-
-# View logs
-docker-compose logs -f
-```
+- **`get_knowledge_base_info`** - Get detailed information about a knowledge base
+  - `knowledge_base_id` (required): The ID of the knowledge base
 
 ## Environment Variables
 
@@ -190,6 +128,23 @@ docker-compose logs -f
 | `MCP_TRANSPORT` | Transport mode: `stdio` or `http` | `stdio` |
 | `MCP_HTTP_HOST` | HTTP server host | `0.0.0.0` |
 | `MCP_HTTP_PORT` | HTTP server port | `8001` |
+| `MCP_CORS_ORIGINS` | Comma-separated CORS origins (empty = no CORS) | Empty |
+| `MCP_RATE_LIMIT_PER_IP` | Rate limit per IP (e.g., "1000/minute") | `1000/minute` |
+| `MCP_RATE_LIMIT_PER_TOKEN` | Rate limit per token | `1000/minute` |
+| `MCP_RATE_LIMIT_HEALTH` | Rate limit for health endpoint | `10/minute` |
+
+## Security
+
+- Input validation and sanitization
+- Rate limiting (per-IP and per-token)
+- CORS protection (disabled by default)
+- Request size limits (10MB max)
+- Error message sanitization
+- Token validation
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and guidelines.
 
 ## License
 
@@ -201,7 +156,7 @@ This project is licensed under the **MIT License**.
 
 **Built with ❤️ by [Ronas IT](https://ronasit.com)**
 
-_Professional mobile development services • Open source contributors_
+_Professional development services • Open source contributors_
 
 [Website](https://ronasit.com) • [GitHub](https://github.com/RonasIT) • [Email](mailto:hello@ronasit.com)
 
