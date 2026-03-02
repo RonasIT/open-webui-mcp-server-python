@@ -35,6 +35,7 @@ venv.bak/
 .idea/
 *.swp
 *.swo
+*.code-workspace
 *~
 .DS_Store
 
