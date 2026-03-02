@@ -5,6 +5,7 @@
 ![Open WebUI](https://img.shields.io/badge/Open%20WebUI-0.7.2+-green.svg)
 ![Transport](https://img.shields.io/badge/transport-stdio%20%7C%20HTTP-lightgrey.svg)
 ![Python](https://img.shields.io/badge/python-3.8+-blue.svg)
+[![Tests](https://github.com/RonasIT/open-webui-mcp-server/actions/workflows/tests.yml/badge.svg)](https://github.com/RonasIT/open-webui-mcp-server/actions/workflows/tests.yml)
 
 **MCP server for Open WebUI Knowledge Bases** – Search and access your knowledge bases from Cursor, Claude Desktop, and other MCP clients
 
