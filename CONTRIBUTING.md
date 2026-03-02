@@ -187,6 +187,13 @@ pytest -v
 pytest --cov=mcp_server --cov-report=html
 ```
 
+### CI (GitHub Actions)
+
+Tests run on every push and pull request to `main` or `development` branches. Add these repository secrets (Settings → Secrets and variables → Actions) to run e2e tests in CI; otherwise only unit tests run:
+
+- `OPEN_WEBUI_API_URL` – Open WebUI API base URL (e.g. `https://your-instance.com/api/v1`)
+- `OPEN_WEBUI_API_TOKEN` – API token from Open WebUI
+
 ## Code Style
 
 ### Python Code Style
