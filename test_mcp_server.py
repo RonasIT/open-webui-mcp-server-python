@@ -250,7 +250,7 @@ class TestSearchKnowledgeBase:
         assert "Document 2 content" in result[0].text
         assert "file1.txt" in result[0].text
 
-        mock_client.npost.assert_called_once()
+        mock_client.post.assert_called_once()
         call_args = mock_client.post.call_args
         assert call_args[0][0] == "/retrieval/query/collection"
         assert call_args[1]["json"]["collection_names"] == ["kb-1"]
