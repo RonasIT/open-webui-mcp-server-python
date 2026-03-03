@@ -187,8 +187,8 @@ class TestListKnowledgeBases:
         assert "No knowledge bases found" in result[0].text
 
     @pytest.mark.asyncio
-    async def test_list_knowledge_bases_with_permission(self, server):
-        """Test listing knowledge bases with write permission."""
+    async def test_list_knowledge_bases_calls_knowledge_endpoint(self, server):
+        """Test listing knowledge bases calls /knowledge/ endpoint."""
         mock_response_obj = MagicMock()
         mock_response_obj.status_code = 200
         mock_response_obj.json = MagicMock(return_value=[])
@@ -196,8 +196,8 @@ class TestListKnowledgeBases:
         mock_client = AsyncMock()
         mock_client.get = AsyncMock(return_value=mock_response_obj)
 
-        await server._list_knowledge_bases_http({"permission": "write"}, mock_client)
-        mock_client.get.assert_called_once_with("/knowledge/list")
+        await server._list_knowledge_bases_http({}, mock_client)
+        mock_client.get.assert_called_once_with("/knowledge/")
 
     @pytest.mark.asyncio
     async def test_list_knowledge_bases_auth_error(self, server):

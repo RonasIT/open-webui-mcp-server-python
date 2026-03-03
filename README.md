@@ -122,7 +122,6 @@ Edit `~/.cursor/mcp.json`:
 ## Available Tools
 
 - **`list_knowledge_bases`** - List all accessible knowledge bases
-  - `permission` (optional): `"read"` or `"write"` (default: `"read"`)
 
 - **`search_knowledge_base`** - Search a knowledge base using semantic search
   - `knowledge_base_id` (required): The ID of the knowledge base

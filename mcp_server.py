@@ -402,14 +402,7 @@ class KnowledgeMCPHTTPWrapper:
                 description="List all knowledge bases accessible via Open WebUI API",
                 inputSchema={
                     "type": "object",
-                    "properties": {
-                        "permission": {
-                            "type": "string",
-                            "enum": ["read", "write"],
-                            "description": "Filter by permission level",
-                            "default": "read",
-                        }
-                    },
+                    "properties": {},
                 },
             ),
             Tool(
@@ -667,24 +660,8 @@ class KnowledgeMCPHTTPWrapper:
         self, arguments: Dict[str, Any], client: httpx.AsyncClient
     ) -> Sequence[TextContent]:
         """List knowledge bases via HTTP API."""
-        permission = arguments.get("permission", "read")
-
-        # Validate permission parameter
-        if permission not in ("read", "write"):
-            raise ValueError("permission must be 'read' or 'write'")
-
         try:
-            # Try /knowledge/list for write permission first, fallback to /knowledge/ if not found
-            # Note: Some OpenWebUI versions may not have /knowledge/list endpoint
-            endpoint = "/knowledge/list" if permission == "write" else "/knowledge/"
-            response = await client.get(endpoint)
-
-            # If /knowledge/list returns 404, fallback to /knowledge/ for write permission too
-            if response.status_code == HTTP_STATUS_NOT_FOUND and permission == "write":
-                log.debug("Endpoint /knowledge/list not found, falling back to /knowledge/")
-                endpoint = "/knowledge/"
-                response = await client.get(endpoint)
-
+            response = await client.get("/knowledge/")
             response.raise_for_status()
             response_data = response.json()
 

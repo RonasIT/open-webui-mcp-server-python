@@ -190,33 +190,16 @@ class TestE2EListKnowledgeBases:
             await server._cleanup_connection(connection_id)
 
     @pytest.mark.asyncio
-    async def test_list_knowledge_bases_read(self, server, connection_client):
-        """Test listing knowledge bases with read permission."""
-        result = await server._list_knowledge_bases_http({"permission": "read"}, connection_client)
-
-        assert len(result) == 1
-        assert isinstance(result[0].text, str)
-        # Should either list knowledge bases or say none found
-        assert (
-            "knowledge base" in result[0].text.lower()
-            or "no knowledge bases" in result[0].text.lower()
-        )
-
-    @pytest.mark.asyncio
-    async def test_list_knowledge_bases_write(self, server, connection_client):
-        """Test listing knowledge bases with write permission."""
-        result = await server._list_knowledge_bases_http({"permission": "write"}, connection_client)
-
-        assert len(result) == 1
-        assert isinstance(result[0].text, str)
-
-    @pytest.mark.asyncio
-    async def test_list_knowledge_bases_default(self, server, connection_client):
-        """Test listing knowledge bases with default (read) permission."""
+    async def test_list_knowledge_bases(self, server, connection_client):
+        """Test listing knowledge bases."""
         result = await server._list_knowledge_bases_http({}, connection_client)
 
         assert len(result) == 1
         assert isinstance(result[0].text, str)
+        assert (
+            "knowledge base" in result[0].text.lower()
+            or "no knowledge bases" in result[0].text.lower()
+        )
 
 
 class TestE2ESearchKnowledgeBase:
