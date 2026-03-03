@@ -187,8 +187,8 @@ class TestListKnowledgeBases:
         assert "No knowledge bases found" in result[0].text
 
     @pytest.mark.asyncio
-    async def test_list_knowledge_bases_with_permission(self, server):
-        """Test listing knowledge bases with write permission."""
+    async def test_list_knowledge_bases_calls_knowledge_endpoint(self, server):
+        """Test listing knowledge bases calls /knowledge/ endpoint."""
         mock_response_obj = MagicMock()
         mock_response_obj.status_code = 200
         mock_response_obj.json = MagicMock(return_value=[])
@@ -196,8 +196,8 @@ class TestListKnowledgeBases:
         mock_client = AsyncMock()
         mock_client.get = AsyncMock(return_value=mock_response_obj)
 
-        await server._list_knowledge_bases_http({"permission": "write"}, mock_client)
-        mock_client.get.assert_called_once_with("/knowledge/list")
+        await server._list_knowledge_bases_http({}, mock_client)
+        mock_client.get.assert_called_once_with("/knowledge/")
 
     @pytest.mark.asyncio
     async def test_list_knowledge_bases_auth_error(self, server):
@@ -328,20 +328,31 @@ class TestGetKnowledgeBaseInfo:
     @pytest.mark.asyncio
     async def test_get_knowledge_base_info_success(self, server):
         """Test successful retrieval of knowledge base info."""
-        mock_response = {
+        mock_kb_response = {
             "id": "kb-1",
             "name": "Test KB",
             "description": "Test description",
-            "files": [{"id": "file-1", "name": "test.txt"}],
             "created_at": "2024-01-01T00:00:00Z",
         }
 
-        mock_response_obj = MagicMock()
-        mock_response_obj.status_code = 200
-        mock_response_obj.json = MagicMock(return_value=mock_response)
-        mock_response_obj.raise_for_status = MagicMock()
+        mock_files_response = {
+            "items": [{"id": "file-1", "name": "test.txt"}],
+            "total": 1,
+        }
+
+        mock_kb_response_obj = MagicMock()
+        mock_kb_response_obj.status_code = 200
+        mock_kb_response_obj.json = MagicMock(return_value=mock_kb_response)
+        mock_kb_response_obj.raise_for_status = MagicMock()
+
+        mock_files_response_obj = MagicMock()
+        mock_files_response_obj.status_code = 200
+        mock_files_response_obj.json = MagicMock(return_value=mock_files_response)
+        mock_files_response_obj.raise_for_status = MagicMock()
+
         mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=mock_response_obj)
+        # First call returns KB info, second call returns files
+        mock_client.get = AsyncMock(side_effect=[mock_kb_response_obj, mock_files_response_obj])
 
         result = await server._get_knowledge_base_info_http(
             {"knowledge_base_id": "kb-1"}, mock_client
@@ -352,7 +363,10 @@ class TestGetKnowledgeBaseInfo:
         assert "kb-1" in result[0].text
         assert "Test KB" in result[0].text
 
-        mock_client.get.assert_called_once_with("/knowledge/kb-1")
+        # Verify both calls were made
+        assert mock_client.get.call_count == 2
+        mock_client.get.assert_any_call("/knowledge/kb-1")
+        mock_client.get.assert_any_call("/knowledge/kb-1/files?page=1")
 
     @pytest.mark.asyncio
     async def test_get_knowledge_base_info_missing_id(self, server):

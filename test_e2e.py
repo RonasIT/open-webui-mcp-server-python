@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 from dotenv import load_dotenv
+from mcp.types import TextContent
 
 from mcp_server import KnowledgeMCPHTTPWrapper
 
@@ -61,33 +62,144 @@ class TestE2EListKnowledgeBases:
     """End-to-end tests for listing knowledge bases."""
 
     @pytest.mark.asyncio
-    async def test_list_knowledge_bases_read(self, server, connection_client):
-        """Test listing knowledge bases with read permission."""
-        result = await server._list_knowledge_bases_http({"permission": "read"}, connection_client)
+    async def test_list_knowledge_bases_from_env(self):
+        """Test listing knowledge bases using credentials from .env file.
 
-        assert len(result) == 1
-        assert isinstance(result[0].text, str)
-        # Should either list knowledge bases or say none found
-        assert (
-            "knowledge base" in result[0].text.lower()
-            or "no knowledge bases" in result[0].text.lower()
+        Expects that knowledge bases will always be returned, and at least one
+        knowledge base with name containing "Frontend" should exist.
+        """
+        # Verify .env file was loaded
+        assert OPEN_WEBUI_API_URL is not None, "OPEN_WEBUI_API_URL not found in .env"
+        assert OPEN_WEBUI_API_TOKEN is not None, "OPEN_WEBUI_API_TOKEN not found in .env"
+
+        # Create server instance with credentials from .env
+        server = KnowledgeMCPHTTPWrapper(
+            api_base_url=OPEN_WEBUI_API_URL, api_token=OPEN_WEBUI_API_TOKEN
         )
 
-    @pytest.mark.asyncio
-    async def test_list_knowledge_bases_write(self, server, connection_client):
-        """Test listing knowledge bases with write permission."""
-        result = await server._list_knowledge_bases_http({"permission": "write"}, connection_client)
+        # Get connection and client
+        connection_id = server._get_connection_id()
+        client = await server.get_client_for_connection(connection_id)
 
-        assert len(result) == 1
-        assert isinstance(result[0].text, str)
+        try:
+            # First, make a direct API call to check the raw response format
+            direct_response = await client.get("/knowledge/")
+            direct_response.raise_for_status()
+            raw_data = direct_response.json()
+
+            # Verify raw response is valid JSON (not HTML error page)
+            assert raw_data is not None, "API returned None"
+            assert isinstance(raw_data, (list, dict)), f"Unexpected response type: {type(raw_data)}"
+
+            # Extract the actual list of knowledge bases from response
+            if isinstance(raw_data, dict):
+                # Handle wrapped responses - OpenWebUI wraps in "items"
+                if "items" in raw_data:
+                    kb_list = raw_data["items"]
+                else:
+                    # Might be a dict where keys are KB IDs and values are KB objects
+                    kb_list = list(raw_data.values())
+            else:
+                kb_list = raw_data
+
+            assert isinstance(kb_list, list), f"Expected list, got {type(kb_list)}"
+            assert len(kb_list) > 0, "Expected at least one knowledge base, but got empty list"
+
+            # Print raw response for debugging
+            print(f"\nRaw API response from {OPEN_WEBUI_API_URL}/knowledge/:")
+            print(f"Response type: {type(raw_data)}")
+            if isinstance(raw_data, dict):
+                print(f"Response keys: {list(raw_data.keys())}")
+            print(f"Knowledge bases count: {len(kb_list)}")
+
+            # Extract knowledge base names and validate structure
+            kb_names = []
+            for kb in kb_list:
+                if isinstance(kb, dict):
+                    kb_id = kb.get("id")
+                    kb_name = kb.get("name")
+
+                    assert kb_id is not None, "KB should have an 'id' field"
+                    assert isinstance(kb_id, str), f"KB ID should be string, got {type(kb_id)}"
+                    assert len(kb_id) > 0, "KB ID should not be empty"
+
+                    if kb_name:
+                        assert isinstance(kb_name, str), "KB name should be string"
+                        kb_names.append(kb_name)
+                        print(f"  KB: {kb_name} (ID: {kb_id})")
+                elif isinstance(kb, str):
+                    # String ID format - we'll need to fetch details to get name
+                    print(f"  KB ID (string): {kb}")
+
+            # Verify at least one knowledge base has name containing "Frontend"
+            assert len(kb_names) > 0, "No knowledge bases with names found in response"
+            frontend_kbs = [name for name in kb_names if "Frontend" in name]
+            assert len(frontend_kbs) > 0, (
+                f"Expected at least one knowledge base with name containing 'Frontend', "
+                f"but found: {kb_names}"
+            )
+
+            print(f"\nFound {len(frontend_kbs)} knowledge base(s) with 'Frontend' in name:")
+            for name in frontend_kbs:
+                print(f"  - {name}")
+
+            # Now test the MCP server method
+            result = await server._list_knowledge_bases_http({}, client)
+
+            # Verify result structure
+            assert len(result) == 1, f"Expected 1 result, got {len(result)}"
+            assert isinstance(
+                result[0], TextContent
+            ), f"Expected TextContent, got {type(result[0])}"
+            result_text = result[0].text
+
+            # Verify result text is not empty
+            assert len(result_text) > 0, "Result text is empty"
+            assert (
+                "no knowledge bases" not in result_text.lower()
+            ), "Result should not indicate no knowledge bases found"
+
+            # Verify the result contains expected information
+            assert "Found" in result_text, "Result should contain 'Found' keyword"
+            assert "knowledge base" in result_text.lower(), "Result should mention knowledge bases"
+
+            # Verify count matches
+            import re
+
+            count_match = re.search(r"Found (\d+) knowledge base", result_text)
+            assert count_match is not None, "Result should contain count of knowledge bases"
+            reported_count = int(count_match.group(1))
+            assert reported_count == len(
+                kb_list
+            ), f"Reported count ({reported_count}) doesn't match actual count ({len(kb_list)})"
+
+            # Verify at least one Frontend KB is mentioned in the result
+            frontend_found = any(
+                "Frontend" in name and name in result_text for name in frontend_kbs
+            )
+            assert frontend_found, (
+                f"Result should contain at least one knowledge base with 'Frontend' in name. "
+                f"Frontend KBs: {frontend_kbs}"
+            )
+
+            # Print the formatted result
+            print("\nFormatted knowledge bases from MCP server:")
+            print(result_text)
+        finally:
+            # Cleanup
+            await server._cleanup_connection(connection_id)
 
     @pytest.mark.asyncio
-    async def test_list_knowledge_bases_default(self, server, connection_client):
-        """Test listing knowledge bases with default (read) permission."""
+    async def test_list_knowledge_bases(self, server, connection_client):
+        """Test listing knowledge bases."""
         result = await server._list_knowledge_bases_http({}, connection_client)
 
         assert len(result) == 1
         assert isinstance(result[0].text, str)
+        assert (
+            "knowledge base" in result[0].text.lower()
+            or "no knowledge bases" in result[0].text.lower()
+        )
 
 
 class TestE2ESearchKnowledgeBase:

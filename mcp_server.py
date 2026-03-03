@@ -402,14 +402,7 @@ class KnowledgeMCPHTTPWrapper:
                 description="List all knowledge bases accessible via Open WebUI API",
                 inputSchema={
                     "type": "object",
-                    "properties": {
-                        "permission": {
-                            "type": "string",
-                            "enum": ["read", "write"],
-                            "description": "Filter by permission level",
-                            "default": "read",
-                        }
-                    },
+                    "properties": {},
                 },
             ),
             Tool(
@@ -477,20 +470,65 @@ class KnowledgeMCPHTTPWrapper:
             try:
                 response = await client.get("/knowledge/")
                 response.raise_for_status()
-                knowledge_bases = response.json()
+                response_data = response.json()
+
+                # Handle different response formats from OpenWebUI API:
+                # - Direct list: [...]
+                # - Wrapped in object: {"items": [...]}
+                # - Dict with KB IDs as keys: {"kb-id-1": {...}, "kb-id-2": {...}}
+                if isinstance(response_data, dict):
+                    if "items" in response_data:
+                        knowledge_bases = response_data["items"]
+                    else:
+                        # Might be a dict where keys are KB IDs and values are KB objects
+                        # Convert to list of values
+                        knowledge_bases = list(response_data.values())
+                        if not knowledge_bases:
+                            # If empty, try treating keys as KB IDs
+                            knowledge_bases = list(response_data.keys())
+                elif isinstance(response_data, list):
+                    knowledge_bases = response_data
+                else:
+                    log.warning(
+                        f"Unexpected response format in list_resources: {type(response_data)}"
+                    )
+                    return []
 
                 resources = []
                 for kb in knowledge_bases:
-                    resources.append(
-                        Resource(
-                            uri=f"knowledge://{kb['id']}",
-                            name=kb.get("name", "Unknown"),
-                            description=kb.get(
-                                "description", f"Knowledge base: {kb.get('name', 'Unknown')}"
-                            ),
-                            mimeType="application/json",
+                    if isinstance(kb, str):
+                        # Response is a list of KB IDs (strings), create minimal resource
+                        kb_id = kb.strip()
+                        if not kb_id:
+                            continue
+                        resources.append(
+                            Resource(
+                                uri=f"knowledge://{kb_id}",
+                                name="Unknown",
+                                description=f"Knowledge base: {kb_id}",
+                                mimeType="application/json",
+                            )
                         )
-                    )
+                    elif isinstance(kb, dict):
+                        # Response contains full KB objects
+                        kb_id = kb.get("id", "Unknown")
+                        if not kb_id or kb_id == "Unknown":
+                            continue
+                        resources.append(
+                            Resource(
+                                uri=f"knowledge://{kb_id}",
+                                name=kb.get("name", "Unknown"),
+                                description=kb.get(
+                                    "description", f"Knowledge base: {kb.get('name', 'Unknown')}"
+                                ),
+                                mimeType="application/json",
+                            )
+                        )
+                    else:
+                        log.warning(
+                            f"Unexpected knowledge base format in list_resources: {type(kb)}"
+                        )
+                        continue
 
                 return resources
             except httpx.HTTPStatusError as e:
@@ -521,6 +559,25 @@ class KnowledgeMCPHTTPWrapper:
                 response = await client.get(f"/knowledge/{kb_id}")
                 response.raise_for_status()
                 kb_data = response.json()
+
+                # Fetch files using the /files endpoint
+                try:
+                    files_response = await client.get(f"/knowledge/{kb_id}/files?page=1")
+                    files_response.raise_for_status()
+                    files_data = files_response.json()
+                    if isinstance(files_data, dict):
+                        kb_data["files"] = files_data.get("items", [])
+                        kb_data["file_count"] = files_data.get(
+                            "total", len(kb_data.get("files", []))
+                        )
+                except httpx.HTTPStatusError:
+                    # If files endpoint fails, continue without files
+                    kb_data["files"] = []
+                    kb_data["file_count"] = 0
+                except Exception as e:
+                    log.debug(f"Error fetching files for KB {kb_id[:8]}...: {e}")
+                    kb_data["files"] = []
+                    kb_data["file_count"] = 0
 
                 return json.dumps(kb_data, indent=2)
             except httpx.HTTPStatusError as e:
@@ -603,31 +660,96 @@ class KnowledgeMCPHTTPWrapper:
         self, arguments: Dict[str, Any], client: httpx.AsyncClient
     ) -> Sequence[TextContent]:
         """List knowledge bases via HTTP API."""
-        permission = arguments.get("permission", "read")
-
-        # Validate permission parameter
-        if permission not in ("read", "write"):
-            raise ValueError("permission must be 'read' or 'write'")
-
         try:
-            # Use /list endpoint for write permission, / for read
-            endpoint = "/knowledge/list" if permission == "write" else "/knowledge/"
-            response = await client.get(endpoint)
+            response = await client.get("/knowledge/")
             response.raise_for_status()
-            kb_list = response.json()
+            response_data = response.json()
+
+            # Handle different response formats from OpenWebUI API:
+            # - Direct list: [...]
+            # - Wrapped in object: {"items": [...]}
+            # - Dict with KB IDs as keys: {"kb-id-1": {...}, "kb-id-2": {...}}
+            if isinstance(response_data, dict):
+                if "items" in response_data:
+                    kb_list = response_data["items"]
+                else:
+                    # Might be a dict where keys are KB IDs and values are KB objects
+                    # Convert to list of values
+                    kb_list = list(response_data.values())
+                    if not kb_list:
+                        # If empty, try treating keys as KB IDs
+                        kb_list = list(response_data.keys())
+            elif isinstance(response_data, list):
+                kb_list = response_data
+            else:
+                log.warning(f"Unexpected response format: {type(response_data)}")
+                raise ValueError(f"Unexpected response format from API: {type(response_data)}")
 
             if not kb_list:
                 return [TextContent(type="text", text="No knowledge bases found.")]
 
-            result_text = f"Found {len(kb_list)} knowledge base(s):\n\n"
-
+            # Handle different response formats:
+            # - If list contains strings (IDs), fetch full details for each
+            # - If list contains dicts (full objects), use them directly
+            kb_details = []
             for kb in kb_list:
-                file_count = len(kb.get("files", []))
-                result_text += f"- {kb.get('name', 'Unknown')} (ID: {kb.get('id')})\n"
+                if isinstance(kb, str):
+                    # Response is a list of IDs, fetch full details
+                    kb_id = kb.strip()
+                    if not kb_id:
+                        continue
+                    try:
+                        kb_response = await client.get(f"/knowledge/{kb_id}")
+                        kb_response.raise_for_status()
+                        kb_details.append(kb_response.json())
+                    except httpx.HTTPStatusError as e:
+                        # Log error but continue processing other knowledge bases
+                        log.warning(
+                            f"Failed to fetch details for knowledge base {kb_id[:8]}...: "
+                            f"HTTP {e.response.status_code}"
+                        )
+                        # Create a minimal entry with just the ID
+                        kb_details.append({"id": kb_id, "name": "Unknown"})
+                elif isinstance(kb, dict):
+                    # Response already contains full objects
+                    kb_details.append(kb)
+                else:
+                    # Unexpected format, skip
+                    log.warning(f"Unexpected knowledge base format: {type(kb)}")
+                    continue
+
+            if not kb_details:
+                return [TextContent(type="text", text="No knowledge bases found.")]
+
+            result_text = f"Found {len(kb_details)} knowledge base(s):\n\n"
+
+            for kb in kb_details:
+                kb_id = kb.get("id", "Unknown")
+                kb_name = kb.get("name", "Unknown")
+
+                # Fetch file count using the /files endpoint
+                file_count = 0
+                try:
+                    files_response = await client.get(f"/knowledge/{kb_id}/files?page=1")
+                    files_response.raise_for_status()
+                    files_data = files_response.json()
+                    if isinstance(files_data, dict) and "total" in files_data:
+                        file_count = files_data.get("total", 0)
+                    elif isinstance(files_data, dict) and "items" in files_data:
+                        file_count = len(files_data.get("items", []))
+                except httpx.HTTPStatusError:
+                    # If files endpoint fails, file_count remains 0
+                    pass
+                except Exception as e:
+                    log.debug(f"Error fetching files for KB {kb_id[:8]}...: {e}")
+
+                result_text += f"- {kb_name} (ID: {kb_id})\n"
                 if kb.get("description"):
                     result_text += f"  Description: {kb.get('description')}\n"
                 result_text += f"  Files: {file_count}\n"
-                result_text += f"  Created: {kb.get('created_at')}\n\n"
+                if kb.get("created_at"):
+                    result_text += f"  Created: {kb.get('created_at')}\n"
+                result_text += "\n"
 
             return [TextContent(type="text", text=result_text)]
 
@@ -654,6 +776,23 @@ class KnowledgeMCPHTTPWrapper:
             response = await client.get(f"/knowledge/{kb_id}")
             response.raise_for_status()
             kb_data = response.json()
+
+            # Fetch files using the /files endpoint
+            try:
+                files_response = await client.get(f"/knowledge/{kb_id}/files?page=1")
+                files_response.raise_for_status()
+                files_data = files_response.json()
+                if isinstance(files_data, dict):
+                    kb_data["files"] = files_data.get("items", [])
+                    kb_data["file_count"] = files_data.get("total", len(kb_data.get("files", [])))
+            except httpx.HTTPStatusError:
+                # If files endpoint fails, continue without files
+                kb_data["files"] = []
+                kb_data["file_count"] = 0
+            except Exception as e:
+                log.debug(f"Error fetching files for KB {kb_id[:8]}...: {e}")
+                kb_data["files"] = []
+                kb_data["file_count"] = 0
 
             return [TextContent(type="text", text=json.dumps(kb_data, indent=2))]
         except httpx.HTTPStatusError as e:
